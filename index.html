@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Round Table</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--side:#f1f5f4;--ink:#17211f;--line:#d5dfdc;--a:#0f766e}
+@media(prefers-color-scheme:dark){:root{--bg:#1b2221;--side:#141a19;--ink:#e6eeec;--line:#33423f;--a:#2a9d90}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+aside{width:250px;background:var(--side);padding:16px;overflow:auto;flex:none}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+input,select,textarea,button{font:inherit;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+button{background:var(--a);border:0;color:#fff;cursor:pointer}
+button:disabled{opacity:.5}
+aside h2{font-size:1rem;margin:16px 0 4px}
+aside input,aside select{margin-bottom:6px;font-size:14px}
+#chat{flex:1;overflow:auto;padding:16px}
+#chat>div{max-width:720px;margin:0 auto 18px;white-space:pre-wrap;overflow-wrap:anywhere}
+#chat>.me{background:var(--side);padding:10px 16px;border-radius:16px}
+#chat b{display:block;color:var(--a)}
+form{display:flex;gap:8px;max-width:752px;width:100%;margin:auto;padding:8px 16px 16px}
+textarea{resize:none;border-radius:16px}
+form button{width:auto;padding:0 20px}
+#menu{display:none}
+@media(max-width:700px){aside{display:none;position:fixed;inset:0 auto 0 0;z-index:2}aside.open{display:block}#menu{display:block;width:auto;margin:8px;align-self:flex-start}}
+</style>
+</head>
+<body>
+<aside id="side">
+  <strong>AI Round Table</strong>
+  <button id="new" style="margin-top:10px">New chat</button>
+  <div id="setup"></div>
+  <p style="font-size:13px">Add at least 2 keys. They are kept only until you close or reload this tab.</p>
+</aside>
+<main>
+  <button id="menu">Settings</button>
+  <div id="chat" aria-live="polite"></div>
+  <form id="form">
+    <textarea id="q" rows="2" placeholder="Ask the AIs anything" aria-label="Your message"></textarea>
+    <button id="send">Send</button>
+  </form>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+
+async function api(url, headers, body) {
+  const r = await fetch(url, body ? {method:"POST", headers:{"Content-Type":"application/json", ...headers}, body:JSON.stringify(body)} : {headers});
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error?.message || "Request failed (" + r.status + ")");
+  return d;
+}
+
+const claudeHead = k => ({"x-api-key":k, "anthropic-version":"2023-06-01", "anthropic-dangerous-direct-browser-access":"true"});
+
+const AI = {
+  Claude: {
+    model: "claude-sonnet-5-6",
+    list: async k => (await api("https://api.anthropic.com/v1/models", claudeHead(k))).data.map(m => m.id),
+    ask: async (k, model, text) => (await api("https://api.anthropic.com/v1/messages", claudeHead(k),
+      {model, max_tokens:2000, messages:[{role:"user", content:text}]})).content.filter(c => c.type === "text").map(c => c.text).join("")
+  },
+  DeepSeek: {
+    model: "",
+    list: async k => (await api("https://api.deepseek.com/models", {Authorization:"Bearer "+k})).data.map(m => m.id),
+    ask: async (k, model, text) => (await api("https://api.deepseek.com/chat/completions", {Authorization:"Bearer "+k},
+      {model, max_tokens:2000, messages:[{role:"user", content:text}]})).choices[0].message.content
+  },
+  Gemini: {
+    model: "gemini-flash-latest",
+    list: async k => (await api("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {"x-goog-api-key":k}))
+      .models.filter(m => m.supportedGenerationMethods.includes("generateContent")).map(m => m.name.replace("models/","")),
+    ask: async (k, model, text) => (await api(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {"x-goog-api-key":k},
+      {contents:[{parts:[{text}]}]})).candidates[0].content.parts.map(p => p.text || "").join("")
+  }
+};
+
+for (const [name, ai] of Object.entries(AI)) {
+  const h = document.createElement("h2"), key = document.createElement("input"), sel = document.createElement("select");
+  h.textContent = name;
+  key.type = "password"; key.placeholder = name + " API key"; key.id = name + "-key";
+  sel.id = name + "-model"; sel.setAttribute("aria-label", name + " model");
+  if (ai.model) sel.add(new Option(ai.model, ai.model));
+  key.onchange = async () => {
+    if (!key.value.trim()) return;
+    try {
+      const ids = await ai.list(key.value.trim());
+      const chosen = ids.includes(sel.value) ? sel.value : ids[0];
+      sel.replaceChildren(...ids.map(id => new Option(id, id)));
+      sel.value = chosen;
+      h.textContent = name + " ✓";
+    } catch (e) { h.textContent = name + ": " + e.message; }
+  };
+  $("setup").append(h, key, sel);
+}
+
+function show(who, text) {
+  const box = document.createElement("div");
+  if (who === "You") box.className = "me";
+  const b = document.createElement("b"), t = document.createElement("span");
+  b.textContent = who; t.textContent = text;
+  box.append(b, t);
+  $("chat").append(box);
+  box.scrollIntoView({block:"end"});
+  return t;
+}
+
+let history = "", busy = false;
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  if (!q || busy) return;
+  const team = Object.keys(AI).filter(n => $(n+"-key").value.trim() && $(n+"-model").value);
+  if (team.length < 2) { show("Setup needed", "Add at least 2 API keys in Settings."); return; }
+  busy = true; $("send").disabled = $("new").disabled = true; $("q").value = "";
+  show("You", q);
+  let talk = history + "\n\nUser: " + q;
+  const run = async (name, label, task) => {
+    const out = show(label, "Thinking…");
+    try {
+      const text = await AI[name].ask($(name+"-key").value.trim(), $(name+"-model").value, task + "\n\n" + talk);
+      out.textContent = text;
+      talk += `\n\n${label}: ${text}`;
+      return text;
+    } catch (err) { out.textContent = "Could not reply: " + err.message; }
+  };
+  for (const n of team) await run(n, n, `You are ${n} in a group discussion with other AIs. Answer the user's latest message. If others have replied, say where you agree or disagree. Under 200 words.`);
+  const final = await run(team[0], "Final solution", "Using the discussion below, give the user one clear final answer. Mention any disagreement that remains.");
+  history += "\n\nUser: " + q + (final ? "\n\nAnswer: " + final : "");
+  busy = false; $("send").disabled = $("new").disabled = false;
+};
+
+$("q").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); } };
+$("new").onclick = () => { history = ""; $("chat").replaceChildren(); };
+$("menu").onclick = () => $("side").classList.toggle("open");
+$("chat").onclick = () => $("side").classList.remove("open");
+</script>
+</body>
+</html>
